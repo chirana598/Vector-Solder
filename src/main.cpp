@@ -15,7 +15,6 @@
 //  the whole conversion before taking the real reading.
 // ============================================================================
 #include <Arduino.h>
-#include <math.h>
 #include <U8g2lib.h>
 #include <PID_v1.h>
 #include <RotaryEncoder.h>
@@ -115,7 +114,7 @@
 #define DRAW_INTERVAL 100 // ms between main-screen refreshes
 
 // Logic levels
-#define STAND_ACTIVE_LEVEL HIGH  // HANDLE_SENSE level when iron is on stand
+#define STAND_ACTIVE_LEVEL LOW  // HANDLE_SENSE level when iron is on stand
 #define ENABLE_ACTIVE_LEVEL HIGH // ENABLE_PIN level when pressed
 
 // ============================================================================

@@ -1,20 +1,30 @@
 // ============================================================================
-//  Soldering Iron Controller — STM32F103 + MAX6675 + C245   v0.6
+//  Soldering Iron Controller — STM32F103 + MAX6675 + C245   v0.8 (FreeRTOS)
 //
-//  Heater control is TIME-PROPORTIONAL and time-multiplexed with the
-//  thermocouple read, in a repeating frame (FRAME_MS):
+//  platformio.ini:
+//    lib_deps = stm32duino/STM32duino FreeRTOS
+//               olikraus/U8g2, br3ttb/PID, mathertel/RotaryEncoder,
+//               khoih-prog/FlashStorage_STM32, adafruit/MAX6675 library
 //
-//   |<-- SETTLE -->|<---- CONVERT (heater OFF) ---->|<------ HEAT window ------>|
-//   | heater OFF   | MAX6675 converting, heater OFF | read temp -> burst ON      |
-//   |   10 ms      |            230 ms              | (current measured here)    |
+//  TASKS
+//   Control (prio 4)  800 ms sense/heat frame. ONLY task that touches the
+//                     MAX6675, the ADC, the PID and the heater-ON edge.
+//                     Feeds the hardware watchdog.
+//   Logic   (prio 3)  10 ms: buttons, enable button, sleep/off/boost timers,
+//                     stand sensor, LED.
+//   Buzzer  (prio 3)  plays beeps from a queue (BUZZ() never blocks).
+//   UI      (prio 2)  display, menus, rotary encoder, flash saves.
 //
-//  The MAX6675 converts continuously and takes 170-220 ms per conversion, so a
-//  short 10 ms pause is not enough: the value you read would still come from a
-//  conversion that started while the heater was on.  We therefore restart the
-//  conversion (dummy read) after the settle time and keep the heater OFF for
-//  the whole conversion before taking the real reading.
+//  Frame (Control task):
+//   | SETTLE 10 ms | CONVERT 230 ms (heater OFF) | read, PID, heater burst |
+//
+//  Any task may cut the heater instantly (heaterCut()).  Only the Control
+//  task ever switches it ON, and only when heaterPermitted() is true.
 // ============================================================================
 #include <Arduino.h>
+#include <STM32FreeRTOS.h>
+#include <IWatchdog.h>
+#include <math.h>
 #include <U8g2lib.h>
 #include <PID_v1.h>
 #include <RotaryEncoder.h>
@@ -31,7 +41,7 @@
 #define VIN_PIN PA0
 #define I_PIN PA3
 #define HANDLE_SENSE_PIN PA8
-#define ENABLE_PIN PB5 // "enable" button
+#define ENABLE_PIN PB5
 
 #define ENC_SW_PIN PB4
 #define ENC_DT_PIN PB3
@@ -40,17 +50,17 @@
 #define LED_R_PIN PB12
 #define LED_G_PIN PB13
 #define LED_B_PIN PB14
-#define CTRL_PIN PB0 // heater MOSFET (plain on/off, no PWM timer used)
+#define CTRL_PIN PB0 // heater MOSFET, plain on/off (needs a gate pull-down!)
 #define BUZZ_PIN PB15
 
 // ============================================================================
 //  CONSTANTS
 // ============================================================================
-#define VERSION "v0.6"
+#define VERSION "v0.8"
 #define TIPMAX 8
 #define TIPNAMELENGTH 7
 #define TIPNAME "C245-i"
-#define DEG "\xc2\xb0" // UTF-8 degree sign
+#define DEG "\xc2\xb0"
 
 #define TEMP_MIN 150
 #define TEMP_MAX 450
@@ -63,70 +73,70 @@
 #define TIME2OFF 15    // minutes
 #define TIMEOFBOOST 40 // seconds
 
-#define SMOOTHIE 0.6f // EMA factor, one sample per frame (~0.8 s)
+#define SMOOTHIE 0.6f
 
-// ---- Control frame timing -------------------------------------------------
-#define FRAME_MS 800         // one sense+heat cycle
-#define TEMP_SETTLE_MS 10    // heater-off settle time before touching the MAX6675
-#define MAX6675_CONV_MS 230  // heater stays OFF this long (conversion is 170-220 ms)
-#define I_MEAS_DELAY_MS 20   // heater-on settle before measuring current
-#define MIN_ON_MS 25         // bursts shorter than this are skipped
-#define HEAT_WINDOW_MS (FRAME_MS - TEMP_SETTLE_MS - MAX6675_CONV_MS)
-#define DUTY_FRAME_MAX (255.0 * HEAT_WINDOW_MS / FRAME_MS) // max duty (of frame)
-#define HEATER_ON_LEVEL HIGH // CTRL_PIN level that turns the heater ON
+// ---- RTOS ----------------------------------------------------------------
+#define WATCHDOG_ENABLE 1 // set 0 while debugging over SWD
+#define WATCHDOG_US 2000000UL
+#define STACK_CONTROL 384 // words
+#define STACK_LOGIC 256
+#define STACK_BUZZER 128
+#define STACK_UI 768
+#define PRIO_CONTROL 4
+#define PRIO_LOGIC 3
+#define PRIO_BUZZER 3
+#define PRIO_UI 2
 
-#define TIP_FAULT_COUNT 2 // consecutive bad reads before "tip missing"
+// ---- Control frame timing --------------------------------------------------
+#define FRAME_MS 800
+#define TEMP_SETTLE_MS 10
+#define MAX6675_CONV_MS 230 // heater OFF for the whole conversion (170-220 ms)
+#define I_MEAS_DELAY_MS 20
+#define MIN_ON_MS 25
+#define HEAT_WINDOW_MS (FRAME_MS - TEMP_SETTLE_MS - MAX6675_CONV_MS - 10)
+#define DUTY_FRAME_MAX (255.0 * HEAT_WINDOW_MS / FRAME_MS)
+#define HEATER_ON_LEVEL HIGH
+
+#define TIP_FAULT_COUNT 2
 
 // ---- Debug ----------------------------------------------------------------
-// While DEBUG is ON the "tip missing" error and the supply-voltage check are
-// disabled.  Runtime setting: Setup -> Debug.
+// Debug ON: "tip missing" screen and supply-voltage check are disabled.
 #define DEBUG_DEFAULT true
 
 // ---- Power / current sensing: 0.01 ohm shunt read DIRECTLY by the 12-bit ADC
-#define SHUNT_OHMS 0.1f
-#define I_AMP_ENABLE false // false = shunt straight to ADC (gain 1). Set true
-                           // later when a shunt amplifier is added.
-#define I_AMP_GAIN 80.0f   // amplifier gain, only used if I_AMP_ENABLE
+#define SHUNT_OHMS 0.01f
+#define I_AMP_ENABLE false // amplifier compensation kept but inactive
+#define I_AMP_GAIN 80.0f
 #define I_AMP_GAIN_EFF (I_AMP_ENABLE ? I_AMP_GAIN : 1.0f)
 #define ADC_VREF 3.3f
 #define ADC_MAX 4095.0f
-#define VIN_DIV 0.09f     // supply voltage divider ratio
-#define V_FALLBACK 24.0f  // used for power maths only in debug if VIN reads ~0
-#define I_SAMPLE_US 2000  // current/voltage averaging window
-// Heater is switched fully ON during a burst, so this is the full-on current
-// (V / R_tip, ~10 A for 24 V on 2.5 ohm).  Set a little above your maximum.
-#define CURRENT_LIMIT 12.0f
+#define VIN_DIV 0.09f
+#define V_FALLBACK 24.0f
+#define I_SAMPLE_US 2000
+#define CURRENT_LIMIT 12.0f // full-on current (V/R) is ~10 A at 24 V
 #define VOLTAGE_MAX 26.0f
 #define VOLTAGE_MIN 5.0f
-#define TIP_R_NOMINAL 2.5f // ohm, only for the very first power estimate
+#define TIP_R_NOMINAL 2.5f
 
-#define POWER_DEFAULT 65 // W
+#define POWER_DEFAULT 65
 #define POWER_MIN 10
 #define POWER_MAX_ABS 100
 #define POWER_STEP 5
 
 #define BEEP_ENABLE true
 #define PID_ENABLE true
-#define DEFAULT_BUZZ_MS 200
 
 #define LONG_PRESS_TIME 650
 #define DEBOUNCE_TIME 30
-#define DRAW_INTERVAL 100 // ms between main-screen refreshes
+#define DRAW_INTERVAL 100
 
-// Logic levels
-#define STAND_ACTIVE_LEVEL LOW  // HANDLE_SENSE level when iron is on stand
-#define ENABLE_ACTIVE_LEVEL HIGH // ENABLE_PIN level when pressed
+#define STAND_ACTIVE_LEVEL HIGH
+#define ENABLE_ACTIVE_LEVEL HIGH
 
 // ============================================================================
 //  MODES
-//   OFF   = cold standby (heater off, screen shows STBY)  <- boot state
-//   SLEEP = warm sleep at SleepTemp
-//   RUN   = heating to set temp, HOLD = at temp, BOOST = set temp + boost
-//
-//   Boot -> OFF.  OFF/SLEEP --(enable / encoder press)--> RUN
-//   RUN/HOLD <-> BOOST (encoder press)
-//   RUN/HOLD/BOOST --(stand or idle timer)--> SLEEP --(off timer)--> OFF
-//   Any fault / tip missing -> OFF
+//   OFF = cold standby (heater off, shown "STBY")  <- boot state
+//   SLEEP = warm sleep at SleepTemp ; RUN / HOLD / BOOST = active
 // ============================================================================
 #define MODE_OFF 0
 #define MODE_SLEEP 1
@@ -139,7 +149,7 @@
 #define FAULT_VOLTAGE 2
 
 // ============================================================================
-//  DATA STRUCTURES  (layout unchanged from v0.6 -> saved settings are kept)
+//  DATA STRUCTURES  (layout unchanged -> saved settings are kept)
 // ============================================================================
 struct Settings
 {
@@ -161,28 +171,35 @@ struct Settings
   bool debugMode;
 };
 
+// One consistent snapshot of the Control task's data for the UI
+struct Telemetry
+{
+  float raw;
+  float temp;
+  bool tipOK;
+  float volt;
+  float amps;
+  float watts;
+  float pOn;
+  uint8_t duty;
+  uint8_t cap;
+};
+
+struct BuzzCmd
+{
+  uint16_t ms;
+  uint8_t count;
+};
+
 // ============================================================================
 //  FORWARD DECLARATIONS
 // ============================================================================
-void rotaryISR();
-void setRotary(int rmin, int rmax, int rstep, int rvalue);
-int getRotary();
-void handleButton();
-void processButton();
-void handleEnableButton();
-void ROTARYCheck();
-void SLEEPCheck();
-void FaultCheck();
-void TipCheck();
-void SENSORCheck();
-void Thermostat();
-void ControlTick();
-void controlReset();
-void controlEnable(bool en);
+void BUZZ(long duration = 200, int buzzcount = 1);
 void setMode(uint8_t m);
-void wakeUp();
-void LED_Handler();
-void BUZZ(long duration = DEFAULT_BUZZ_MS, int buzzcount = 1);
+void heaterCut();
+void menuEnter();
+void menuExit();
+void buttonFlush();
 void loadSettings();
 void saveSettings();
 
@@ -204,7 +221,7 @@ uint16_t InputScreen(const char *Items[]);
 uint8_t InputNameScreen();
 
 // ============================================================================
-//  DISPLAY + ENCODER + SENSOR
+//  HARDWARE OBJECTS
 // ============================================================================
 U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g(U8G2_R0);
 RotaryEncoder encoder(ENC_CLK_PIN, ENC_DT_PIN, RotaryEncoder::LatchMode::FOUR3);
@@ -237,71 +254,80 @@ const char *DeleteMessage[] = {"Warning", "Cannot delete", "your last tip!"};
 const char *OverVOLTmessage[] = {"VOLTAGE FAULT", "DISCONNECT"};
 const char *OverCURRmessage[] = {"OVER CURRENT", "AUTO CUTOFF"};
 const char *TipMissingMessage[] = {"TIP MISSING!", "Check tip &", "connection."};
+const char *WdtMessage[] = {"WDT RESET!", "Control hung,", "heater cut."};
 const char *MaxTipMessage[] = {"Max tips reached"};
 
 // ============================================================================
-//  GLOBAL STATE
+//  SHARED STATE  (see ownership comments)
 // ============================================================================
-uint8_t mode = MODE_OFF; // boots into cold standby
+// -- mode: written via setMode()/modeCAS() only
+volatile uint8_t mode = MODE_OFF;
 
-// Temperature pipeline
-float SmoothedTEMP = 0;
-double Input = 0, Output = 0, Setpoint = 0;
-double CurrentTemp = 0;
-uint16_t SetTemp = TEMP_DEFAULT;
-uint16_t gap = 0;
-bool tempInit = false;
-bool tipOK = false;
-uint8_t tipFaultCount = 0;
-
-// Power
-float VOLTAGE = 0;       // supply voltage, measured with heater OFF
-float CURRENT = 0;       // last heater-on current (A)
-float POWER = 0;         // last heater-on power (W)
-float iOffsetV = 0;      // zero-current offset of the shunt input (V)
-bool iSaturated = false;
-float pOnEst = 0;        // measured power while heater fully ON (W)
-double powerCap = DUTY_FRAME_MAX; // max duty (0-255, fraction of frame)
-uint8_t lastDuty = 0;    // duty commanded this frame (0-255)
-
-// Tips
-char TipName[TIPMAX][TIPNAMELENGTH];
-int16_t tipTrim[TIPMAX];
-int16_t activeTrim = 0;
-uint8_t CurrentTip = 0;
-uint8_t NumberOfTips = 1;
-
-// User settings
+// -- settings: written by UI, read by other tasks
+volatile uint16_t SetTemp = TEMP_DEFAULT;
+volatile uint16_t SleepTemp = TEMP_SLEEP;
+volatile uint8_t BoostTemp = TEMP_BOOST;
+volatile uint8_t MaxPower = POWER_DEFAULT;
+volatile bool PIDenable = PID_ENABLE;
+volatile bool debugMode = DEBUG_DEFAULT;
+volatile int16_t activeTrim = 0;
 uint16_t DefaultTemp = TEMP_DEFAULT;
-uint16_t SleepTemp = TEMP_SLEEP;
-uint8_t BoostTemp = TEMP_BOOST;
 uint8_t time2sleep = TIME2SLEEP;
 uint8_t time2off = TIME2OFF;
 uint8_t timeOfBoost = TIMEOFBOOST;
 uint8_t MainScrType = 1;
-uint8_t MaxPower = POWER_DEFAULT;
-bool PIDenable = PID_ENABLE;
 bool beepEnable = BEEP_ENABLE;
-bool debugMode = DEBUG_DEFAULT;
 
-// Timing
-uint32_t sleepmillis = 0;
-uint32_t boostmillis = 0;
-uint32_t buzzerPreviousMillis = 0;
-uint8_t goneSeconds = 0;
+// -- tips (UI only)
+char TipName[TIPMAX][TIPNAMELENGTH];
+int16_t tipTrim[TIPMAX];
+uint8_t CurrentTip = 0;
+uint8_t NumberOfTips = 1;
 
-volatile bool userActivity = false; // resets idle timer, never wakes
+// -- Control task private
+float SmoothedTEMP = 0;
+double Input = 0, Output = 0, Setpoint = 0;
+double CurrentTemp = 0;
+uint16_t gap = 0;
+bool tempInit = false;
+uint8_t tipFaultCount = 0;
+float VOLTAGE = 0, CURRENT = 0, POWER = 0;
+float iOffsetV = 0;
+bool iSaturated = false;
+float pOnEst = 0;
+double powerCap = DUTY_FRAME_MAX;
+uint8_t lastDuty = 0;
+uint32_t onMs = 0;
+bool pidActive = false;
+volatile bool tipOK = false;
+volatile bool pOnReset = false; // UI asks Control to forget pOnEst (tip change)
+
+// -- inter-task flags
+volatile bool heaterOn = false;
+volatile uint8_t menuDepth = 0;      // >0: heater forbidden (menus/messages)
+volatile bool calibActive = false;   // calibration may heat while in a menu
 volatile uint8_t faultPending = FAULT_NONE;
+volatile bool setupRequested = false;
+volatile bool userActivity = false;
+volatile bool uiOwnsButton = false;  // Info/Calibration consume button events
+volatile uint32_t sleepmillis = 0;
+volatile uint32_t boostmillis = 0;
+volatile uint8_t goneSeconds = 0;
+bool wdtResetFlag = false;
+
+Telemetry tele = {0, 0, false, 0, 0, 0, 0, 0, 255};
+
+// -- RTOS handles
+TaskHandle_t controlTaskHandle = NULL;
+QueueHandle_t buzzerQueue = NULL;
 
 // ============================================================================
-//  PID
+//  PID  (output 0..255 = fraction of the frame the heater is ON)
+//  Starting values for ~1 Hz control -- tune on the bench.
 // ============================================================================
-// Starting values for a ~1 Hz control frame -- tune on the bench.
-// Output = 0..255 = fraction of the frame the heater is ON.
 double aggKp = 20, aggKi = 0.3, aggKd = 8;
 double consKp = 10, consKi = 0.25, consKd = 6;
 PID ctrl(&Input, &Output, &Setpoint, aggKp, aggKi, aggKd, DIRECT);
-bool pidActive = false;
 
 // ============================================================================
 //  EEPROM
@@ -310,256 +336,103 @@ const uint32_t EEPROM_IDENT = 0xBEEFDEB1;
 Settings settings;
 
 // ============================================================================
-//  HEATER + CONTROL ENGINE
+//  SMALL HELPERS
 // ============================================================================
-enum Phase : uint8_t
+static inline TickType_t tms(uint32_t ms)
 {
-  PH_SETTLE, // heater off, waiting for things to settle
-  PH_CONVERT, // heater off, MAX6675 doing a clean conversion
-  PH_HEAT    // read done, heater burst + power measurement
-};
+  TickType_t t = pdMS_TO_TICKS(ms);
+  return t ? t : 1;
+}
 
-Phase phase = PH_SETTLE;
-bool controlEnabled = false;
-bool heaterOn = false;
-bool iMeasured = false;
-uint32_t frameStart = 0;
-uint32_t phaseStart = 0;
-uint32_t onMs = 0;
+static inline void wdtFeed()
+{
+#if WATCHDOG_ENABLE
+  IWatchdog.reload();
+#endif
+}
 
-void heaterPin(bool on)
+Telemetry teleGet()
+{
+  Telemetry t;
+  taskENTER_CRITICAL();
+  t = tele;
+  taskEXIT_CRITICAL();
+  return t;
+}
+
+bool takeEvent(volatile bool &flag)
+{
+  bool v;
+  taskENTER_CRITICAL();
+  v = flag;
+  flag = false;
+  taskEXIT_CRITICAL();
+  return v;
+}
+
+// Last-resort halt: heater is off, PC13 blinks fast
+void fatalHalt()
+{
+  digitalWrite(CTRL_PIN, !HEATER_ON_LEVEL);
+  for (;;)
+  {
+    digitalWrite(PC13, !digitalRead(PC13));
+    for (volatile uint32_t i = 0; i < 300000; i++)
+    {
+    }
+  }
+}
+
+extern "C" void vApplicationStackOverflowHook(TaskHandle_t, char *)
+{
+  fatalHalt();
+}
+
+// ============================================================================
+//  HEATER
+// ============================================================================
+void heaterWrite(bool on)
 {
   digitalWrite(CTRL_PIN, on ? HEATER_ON_LEVEL : !HEATER_ON_LEVEL);
   heaterOn = on;
 }
 
-float supplyV(float measured)
+// Callable from ANY task: heater off now, and abort the Control task's burst
+void heaterCut()
 {
-  return (debugMode && measured < VOLTAGE_MIN) ? V_FALLBACK : measured;
+  digitalWrite(CTRL_PIN, !HEATER_ON_LEVEL);
+  heaterOn = false;
+  if (controlTaskHandle)
+    xTaskNotifyGive(controlTaskHandle);
 }
 
-float readSupplyVoltage()
+bool heaterPermitted()
 {
-  uint32_t sv = 0;
-  for (uint8_t i = 0; i < 8; i++)
-    sv += analogRead(VIN_PIN);
-  return (((float)sv / 8.0f) * ADC_VREF / ADC_MAX) / VIN_DIV;
-}
-
-// Supply voltage with the heater OFF + voltage fault (disabled in debug)
-void measureIdleVoltage()
-{
-  VOLTAGE = readSupplyVoltage();
-
-  if (!debugMode)
-  {
-    static uint8_t vCount = 0;
-    if (VOLTAGE >= VOLTAGE_MAX || (VOLTAGE > 0.5f && VOLTAGE <= VOLTAGE_MIN))
-    {
-      if (++vCount >= 3)
-      {
-        vCount = 0;
-        faultPending = FAULT_VOLTAGE;
-      }
-    }
-    else
-      vCount = 0;
-  }
-}
-
-// Zero-current offset of the shunt input. Call with heater OFF.
-void calibrateCurrentOffset()
-{
-  heaterPin(false);
-  delay(20);
-  uint32_t sum = 0;
-  for (uint8_t i = 0; i < 64; i++)
-  {
-    sum += analogRead(I_PIN);
-    delay(1);
-  }
-  iOffsetV = ((float)sum / 64.0f) * ADC_VREF / ADC_MAX;
-}
-
-// Heater is fully ON here, so this is the real full-on current and power.
-// I = V_shunt / 0.01 ohm   (divided by the amplifier gain if enabled)
-void measureOnPower()
-{
-  uint32_t t0 = micros();
-  uint32_t si = 0, sv = 0;
-  uint16_t n = 0;
-  while ((uint32_t)(micros() - t0) < I_SAMPLE_US)
-  {
-    si += analogRead(I_PIN);
-    sv += analogRead(VIN_PIN);
-    n++;
-  }
-  if (!n)
-    return;
-
-  float adcI = (float)si / n;
-  float adcV = (float)sv / n;
-  iSaturated = (adcI >= 4000.0f);
-
-  float vI = adcI * ADC_VREF / ADC_MAX;
-  float amps = ((vI - iOffsetV) / I_AMP_GAIN_EFF) / SHUNT_OHMS;
-  CURRENT = (amps < 0) ? 0 : amps;
-
-  float vOn = supplyV((adcV * ADC_VREF / ADC_MAX) / VIN_DIV);
-  POWER = vOn * CURRENT;
-
-  if (POWER > 2.0f)
-    pOnEst = (pOnEst <= 0) ? POWER : pOnEst + 0.5f * (POWER - pOnEst);
-}
-
-// Max-power limiter: average power = P_on * duty  ->  duty cap = MaxPower / P_on
-void updatePowerLimit()
-{
-  float p = pOnEst;
-  if (p <= 0)
-  {
-    float v = supplyV(VOLTAGE);
-    if (v > VOLTAGE_MIN)
-      p = (v * v) / TIP_R_NOMINAL; // first guess until a burst is measured
-  }
-
-  double cap = (p > 0) ? (255.0 * MaxPower / p) : DUTY_FRAME_MAX;
-  if (cap > DUTY_FRAME_MAX)
-    cap = DUTY_FRAME_MAX;
-  if (cap < 2.0)
-    cap = 2.0;
-
-  powerCap = cap;
-  ctrl.SetOutputLimits(0, powerCap); // also gives PID anti-windup
-}
-
-void controlReset()
-{
-  heaterPin(false);
-  lastDuty = 0;
-  onMs = 0;
-  Output = 0;
-  if (pidActive)
-  {
-    ctrl.SetMode(MANUAL);
-    pidActive = false;
-  }
-  phase = PH_SETTLE;
-  frameStart = phaseStart = millis();
-}
-
-void controlEnable(bool en)
-{
-  controlEnabled = en;
-  if (en)
-    controlReset();
-  else
-  {
-    heaterPin(false);
-    lastDuty = 0;
-    onMs = 0;
-    Output = 0;
-  }
-}
-
-// Non-blocking state machine. Call as often as possible (loop, BUZZ, ...).
-void ControlTick()
-{
-  if (!controlEnabled)
-    return;
-
-  if (faultPending != FAULT_NONE)
-  {
-    heaterPin(false);
-    return;
-  }
-
-  uint32_t now = millis();
-
-  switch (phase)
-  {
-  case PH_SETTLE:
-    // heater has been OFF since the end of the last frame
-    if (now - phaseStart >= TEMP_SETTLE_MS)
-    {
-      thermocouple.readCelsius(); // dummy read: aborts the conversion that ran
-                                  // with the heater ON and starts a clean one
-      measureIdleVoltage();
-      phase = PH_CONVERT;
-      phaseStart = millis();
-    }
-    break;
-
-  case PH_CONVERT:
-    // heater stays OFF for the whole conversion
-    if (now - phaseStart >= MAX6675_CONV_MS)
-    {
-      SENSORCheck();  // clean reading
-      Thermostat();   // decides onMs for this frame
-      phase = PH_HEAT;
-      phaseStart = millis();
-      iMeasured = false;
-      if (onMs > 0)
-        heaterPin(true);
-    }
-    break;
-
-  case PH_HEAT:
-    if (heaterOn)
-    {
-      uint32_t t = now - phaseStart;
-
-      if (!iMeasured && t >= I_MEAS_DELAY_MS)
-      {
-        measureOnPower();
-        iMeasured = true;
-
-        static uint8_t ocCount = 0;
-        if (CURRENT >= CURRENT_LIMIT || iSaturated)
-        {
-          heaterPin(false);
-          onMs = 0;
-          if (++ocCount >= 2)
-          {
-            ocCount = 0;
-            faultPending = FAULT_OVERCURRENT;
-          }
-        }
-        else
-          ocCount = 0;
-      }
-
-      if (heaterOn && t >= onMs)
-        heaterPin(false);
-    }
-
-    if (now - frameStart >= FRAME_MS)
-    {
-      heaterPin(false);
-      frameStart = now;
-      phaseStart = now;
-      phase = PH_SETTLE;
-    }
-    break;
-  }
+  return faultPending == FAULT_NONE &&
+         (menuDepth == 0 || calibActive) &&
+         mode != MODE_OFF && tipOK;
 }
 
 // ============================================================================
-//  MODE HANDLING  (single place for all transitions)
+//  MODE HANDLING
 // ============================================================================
 void setMode(uint8_t m)
 {
-  if (m == mode)
+  bool changed = false;
+  taskENTER_CRITICAL();
+  if (mode != m)
+  {
+    mode = m;
+    changed = true;
+  }
+  taskEXIT_CRITICAL();
+  if (!changed)
     return;
-  mode = m;
 
   switch (m)
   {
   case MODE_OFF:
-    heaterPin(false);
-    onMs = 0;
-    Output = 0;
-    lastDuty = 0;
+    heaterCut();
     break;
   case MODE_RUN:
     sleepmillis = millis();
@@ -573,49 +446,44 @@ void setMode(uint8_t m)
   }
 }
 
+// Atomic conditional change (used for RUN <-> HOLD so the Control task never
+// overwrites a mode change made by the Logic/UI tasks)
+bool modeCAS(uint8_t from, uint8_t to)
+{
+  bool ok = false;
+  taskENTER_CRITICAL();
+  if (mode == from)
+  {
+    mode = to;
+    ok = true;
+  }
+  taskEXIT_CRITICAL();
+  return ok;
+}
+
 void wakeUp() { setMode(MODE_RUN); }
 
 // ============================================================================
-//  ROTARY ENCODER
+//  MENU / BUTTON OWNERSHIP
 // ============================================================================
-int16_t rotaryMin = TEMP_MIN;
-int16_t rotaryMax = TEMP_MAX;
-int16_t rotaryStep = TEMP_STEP;
-int16_t rotaryOffset = 0;
-int16_t rotaryBaseValue = 0;
-
-void rotaryISR() { encoder.tick(); }
-
-void setRotary(int rmin, int rmax, int rstep, int rvalue)
+void menuEnter()
 {
-  rotaryMin = rmin;
-  rotaryMax = rmax;
-  rotaryStep = rstep;
-  rotaryBaseValue = rvalue;
-  rotaryOffset = encoder.getPosition();
+  taskENTER_CRITICAL();
+  menuDepth++;
+  taskEXIT_CRITICAL();
+  heaterCut();
 }
 
-int getRotary()
+void menuExit()
 {
-  int16_t delta = (int16_t)(encoder.getPosition() - rotaryOffset);
-  int16_t value = rotaryBaseValue + delta * rotaryStep;
-  if (value < rotaryMin)
-  {
-    value = rotaryMin;
-    rotaryOffset = encoder.getPosition();
-    rotaryBaseValue = rotaryMin;
-  }
-  else if (value > rotaryMax)
-  {
-    value = rotaryMax;
-    rotaryOffset = encoder.getPosition();
-    rotaryBaseValue = rotaryMax;
-  }
-  return value;
+  taskENTER_CRITICAL();
+  if (menuDepth)
+    menuDepth--;
+  taskEXIT_CRITICAL();
 }
 
 // ============================================================================
-//  BUTTONS
+//  BUTTONS  (Logic task owns the state machine)
 // ============================================================================
 enum BtnState
 {
@@ -623,11 +491,21 @@ enum BtnState
   BTN_PRESSED,
   BTN_HELD
 };
-BtnState btnState = BTN_IDLE;
+volatile BtnState btnState = BTN_IDLE;
 uint32_t btnPressTime = 0;
-bool shortPress = false;
-bool longPress = false;
-bool globalButtonHandling = true;
+volatile bool shortPress = false;
+volatile bool longPress = false;
+
+// Forces "held" so the release of the press that closed a menu/message
+// produces no event (cannot wake or boost the iron).
+void buttonFlush()
+{
+  taskENTER_CRITICAL();
+  btnState = BTN_HELD;
+  shortPress = false;
+  longPress = false;
+  taskEXIT_CRITICAL();
+}
 
 void handleButton()
 {
@@ -670,34 +548,26 @@ void handleButton()
   }
 }
 
-void processButton()
+void processButton() // Logic task, only when no menu is active
 {
-  if (!globalButtonHandling)
-    return;
-
-  if (shortPress)
+  if (takeEvent(shortPress))
   {
-    shortPress = false;
     BUZZ(40, 1);
     userActivity = true;
-
     if (mode == MODE_OFF || mode == MODE_SLEEP)
-    {
       wakeUp();
-      return;
-    }
-    setMode(mode == MODE_BOOST ? MODE_RUN : MODE_BOOST);
+    else
+      setMode(mode == MODE_BOOST ? MODE_RUN : MODE_BOOST);
   }
 
-  if (longPress)
+  if (takeEvent(longPress))
   {
-    longPress = false;
     BUZZ(120, 2);
-    SetupScreen();
+    menuEnter(); // released by SetupScreen() when it exits
+    setupRequested = true;
   }
 }
 
-// Dedicated ENABLE button (rising edge): wakes from standby / sleep
 void handleEnableButton()
 {
   static bool last = (digitalRead(ENABLE_PIN) == ENABLE_ACTIVE_LEVEL);
@@ -708,7 +578,7 @@ void handleEnableButton()
   {
     lastChange = millis();
     last = now;
-    if (now && (mode == MODE_SLEEP || mode == MODE_OFF))
+    if (now && menuDepth == 0 && (mode == MODE_SLEEP || mode == MODE_OFF))
     {
       BUZZ(100, 1);
       wakeUp();
@@ -717,38 +587,43 @@ void handleEnableButton()
 }
 
 // ============================================================================
-//  BUZZER  (keeps the control engine running while it waits)
+//  BUZZER  (queue + task, never blocks the caller)
 // ============================================================================
 void BUZZ(long duration, int buzzcount)
 {
-  if (!beepEnable)
+  if (!beepEnable || !buzzerQueue)
     return;
-  int i = 0;
-  bool run = true;
-  buzzerPreviousMillis = millis() - (unsigned long)duration;
-  while (run)
+  BuzzCmd c;
+  c.ms = (uint16_t)duration;
+  c.count = (uint8_t)buzzcount;
+  xQueueSend(buzzerQueue, &c, 0);
+}
+
+void BuzzerTask(void *)
+{
+  BuzzCmd c;
+  for (;;)
   {
-    ControlTick();
-    unsigned long now = millis();
-    if (now - buzzerPreviousMillis >= (unsigned long)duration)
+    if (xQueueReceive(buzzerQueue, &c, portMAX_DELAY) == pdTRUE)
     {
-      digitalWrite(BUZZ_PIN, !digitalRead(BUZZ_PIN));
-      buzzerPreviousMillis = now;
-      if (digitalRead(BUZZ_PIN) == HIGH)
-        i++;
+      for (uint8_t i = 0; i < c.count; i++)
+      {
+        digitalWrite(BUZZ_PIN, HIGH);
+        vTaskDelay(tms(c.ms));
+        digitalWrite(BUZZ_PIN, LOW);
+        if (i + 1 < c.count)
+          vTaskDelay(tms(c.ms));
+      }
     }
-    if (i == buzzcount && digitalRead(BUZZ_PIN) == LOW)
-      run = false;
   }
-  digitalWrite(BUZZ_PIN, LOW);
 }
 
 // ============================================================================
-//  SENSOR  (MAX6675 returns NAN when thermocouple is open / tip missing)
+//  CONTROL TASK: sensor, power, thermostat
 // ============================================================================
 void SENSORCheck()
 {
-  float raw = thermocouple.readCelsius();
+  float raw = thermocouple.readCelsius(); // NAN when thermocouple is open
   bool valid = !isnan(raw) && raw >= 0.0f && raw <= 1023.75f;
 
   if (!valid)
@@ -777,14 +652,113 @@ void SENSORCheck()
   CurrentTemp = SmoothedTEMP + activeTrim;
 }
 
-// ============================================================================
-//  THERMOSTAT  (called once per frame; only decides the burst length onMs)
-// ============================================================================
+float supplyV(float measured)
+{
+  return (debugMode && measured < VOLTAGE_MIN) ? V_FALLBACK : measured;
+}
+
+float readSupplyVoltage()
+{
+  uint32_t sv = 0;
+  for (uint8_t i = 0; i < 8; i++)
+    sv += analogRead(VIN_PIN);
+  return (((float)sv / 8.0f) * ADC_VREF / ADC_MAX) / VIN_DIV;
+}
+
+// Supply voltage with heater OFF; fault only while the iron is active
+void measureIdleVoltage()
+{
+  VOLTAGE = readSupplyVoltage();
+
+  static uint8_t vCount = 0;
+  if (!debugMode && mode != MODE_OFF &&
+      (VOLTAGE >= VOLTAGE_MAX || (VOLTAGE > 0.5f && VOLTAGE <= VOLTAGE_MIN)))
+  {
+    if (++vCount >= 3)
+    {
+      vCount = 0;
+      faultPending = FAULT_VOLTAGE;
+    }
+  }
+  else
+    vCount = 0;
+}
+
+void calibrateCurrentOffset() // call with heater OFF (before scheduler)
+{
+  heaterWrite(false);
+  delay(20);
+  uint32_t sum = 0;
+  for (uint8_t i = 0; i < 64; i++)
+  {
+    sum += analogRead(I_PIN);
+    delay(1);
+  }
+  iOffsetV = ((float)sum / 64.0f) * ADC_VREF / ADC_MAX;
+}
+
+// Heater fully ON: real full-on current and power.  I = V_shunt / 0.01 ohm
+void measureOnPower()
+{
+  uint32_t t0 = micros();
+  uint32_t si = 0, sv = 0;
+  uint16_t n = 0;
+  while ((uint32_t)(micros() - t0) < I_SAMPLE_US)
+  {
+    si += analogRead(I_PIN);
+    sv += analogRead(VIN_PIN);
+    n++;
+  }
+  if (!n)
+    return;
+
+  float adcI = (float)si / n;
+  float adcV = (float)sv / n;
+  iSaturated = (adcI >= 4000.0f);
+
+  float vI = adcI * ADC_VREF / ADC_MAX;
+  float amps = ((vI - iOffsetV) / I_AMP_GAIN_EFF) / SHUNT_OHMS;
+  CURRENT = (amps < 0) ? 0 : amps;
+
+  float vOn = supplyV((adcV * ADC_VREF / ADC_MAX) / VIN_DIV);
+  POWER = vOn * CURRENT;
+
+  if (POWER > 2.0f)
+    pOnEst = (pOnEst <= 0) ? POWER : pOnEst + 0.5f * (POWER - pOnEst);
+}
+
+// avg power = P_on * duty  ->  duty cap = MaxPower / P_on
+void updatePowerLimit()
+{
+  if (pOnReset)
+  {
+    pOnReset = false;
+    pOnEst = 0;
+  }
+
+  float p = pOnEst;
+  if (p <= 0)
+  {
+    float v = supplyV(VOLTAGE);
+    if (v > VOLTAGE_MIN)
+      p = (v * v) / TIP_R_NOMINAL;
+  }
+
+  double cap = (p > 0) ? (255.0 * MaxPower / p) : DUTY_FRAME_MAX;
+  if (cap > DUTY_FRAME_MAX)
+    cap = DUTY_FRAME_MAX;
+  if (cap < 2.0)
+    cap = 2.0;
+
+  powerCap = cap;
+  ctrl.SetOutputLimits(0, powerCap); // also anti-windup
+}
+
 void Thermostat()
 {
   updatePowerLimit();
 
-  if (mode == MODE_OFF || !tipOK || CurrentTemp > TEMP_MAX + 30)
+  if (!heaterPermitted() || CurrentTemp > TEMP_MAX + 30)
   {
     Output = 0;
     lastDuty = 0;
@@ -803,7 +777,8 @@ void Thermostat()
     pidActive = true;
   }
 
-  switch (mode)
+  uint8_t m = mode;
+  switch (m)
   {
   case MODE_SLEEP:
     Setpoint = SleepTemp;
@@ -835,10 +810,10 @@ void Thermostat()
     Output = (Input < Setpoint) ? powerCap : 0; // simple on/off
   }
 
-  if (mode == MODE_RUN && gap <= 3)
-    mode = MODE_HOLD;
-  else if (mode == MODE_HOLD && gap >= 6)
-    mode = MODE_RUN;
+  if (gap <= 3)
+    modeCAS(MODE_RUN, MODE_HOLD);
+  else if (gap >= 6)
+    modeCAS(MODE_HOLD, MODE_RUN);
 
   if (isnan(Output) || Output < 0)
     Output = 0;
@@ -853,127 +828,122 @@ void Thermostat()
     onMs = 0;
 }
 
-// ============================================================================
-//  FAULT / TIP CHECKS  (UI part, called from loop)
-// ============================================================================
-void FaultCheck()
+void publishTelemetry()
 {
-  if (faultPending == FAULT_NONE)
-    return;
-
-  uint8_t f = faultPending;
-  faultPending = FAULT_NONE;
-
-  bool was = controlEnabled;
-  controlEnable(false);
-  setMode(MODE_OFF);
-  if (f == FAULT_OVERCURRENT)
-    MessageScreen(OverCURRmessage, 2);
-  else
-    MessageScreen(OverVOLTmessage, 2);
-  shortPress = false;
-  longPress = false;
-  sleepmillis = millis();
-  controlEnable(was);
+  Telemetry t;
+  t.raw = SmoothedTEMP;
+  t.temp = (float)CurrentTemp;
+  t.tipOK = tipOK;
+  t.volt = VOLTAGE;
+  t.amps = CURRENT;
+  t.watts = POWER;
+  t.pOn = pOnEst;
+  t.duty = lastDuty;
+  t.cap = (uint8_t)powerCap;
+  taskENTER_CRITICAL();
+  tele = t;
+  taskEXIT_CRITICAL();
 }
 
-void TipCheck()
+// One heater burst. Heater is switched ON here and nowhere else.
+void runBurst()
 {
-  static bool shown = false;
-
-  if (tipOK)
-  {
-    shown = false;
-    return;
-  }
-  if (debugMode || shown) // disabled in debug mode
+  if (onMs == 0 || !heaterPermitted())
     return;
 
-  shown = true;
-  bool was = controlEnabled;
-  controlEnable(false);
-  setMode(MODE_OFF);
-  MessageScreen(TipMissingMessage, 3);
-  shortPress = false;
-  longPress = false;
-  sleepmillis = millis();
-  controlEnable(was);
-}
-
-// ============================================================================
-//  ROTARY CHECK
-// ============================================================================
-void ROTARYCheck()
-{
-  static uint16_t lastSet = 0;
-  SetTemp = (uint16_t)getRotary();
-  if (SetTemp != lastSet)
+  ulTaskNotifyTake(pdTRUE, 0); // clear stale "cut" notifications
+  heaterWrite(true);
+  if (!heaterPermitted()) // closes the race with a cut that arrived just now
   {
-    lastSet = SetTemp;
-    userActivity = true;
+    heaterWrite(false);
+    return;
   }
 
-  if (mode == MODE_BOOST && timeOfBoost)
+  // let the current settle, unless someone cuts the heater meanwhile
+  if (ulTaskNotifyTake(pdTRUE, tms(I_MEAS_DELAY_MS)))
   {
-    goneSeconds = (uint8_t)((millis() - boostmillis) / 1000);
-    if (goneSeconds >= timeOfBoost)
+    heaterWrite(false);
+    return;
+  }
+
+  measureOnPower();
+
+  static uint8_t ocCount = 0;
+  if (CURRENT >= CURRENT_LIMIT || iSaturated)
+  {
+    heaterWrite(false);
+    if (++ocCount >= 2)
     {
-      setMode(MODE_RUN);
-      BUZZ(200, 1);
+      ocCount = 0;
+      faultPending = FAULT_OVERCURRENT;
     }
+    return;
   }
+  ocCount = 0;
+
+  int32_t remaining = (int32_t)onMs - I_MEAS_DELAY_MS - (I_SAMPLE_US / 1000);
+  if (remaining > 0)
+    ulTaskNotifyTake(pdTRUE, tms((uint32_t)remaining)); // returns early on cut
+
+  heaterWrite(false);
 }
 
-// ============================================================================
-//  SLEEP CHECK  (wake-up is ONLY by the enable button / encoder press)
-// ============================================================================
-void SLEEPCheck()
+void ControlTask(void *)
 {
-  bool onStand = (digitalRead(HANDLE_SENSE_PIN) == STAND_ACTIVE_LEVEL);
-  bool active = (mode == MODE_RUN || mode == MODE_HOLD || mode == MODE_BOOST);
+  TickType_t lastWake = xTaskGetTickCount();
 
-  if (userActivity)
+  for (;;)
   {
-    userActivity = false;
-    sleepmillis = millis();
-  }
-  uint32_t idleMin = (millis() - sleepmillis) / 60000UL;
+    wdtFeed();
 
-  if (active && (onStand || (time2sleep > 0 && idleMin >= time2sleep)))
-  {
-    setMode(MODE_SLEEP);
-    if (onStand)
-      BUZZ(150, 1);
-    else
-      BUZZ(400, 2);
-  }
-  else if (mode == MODE_SLEEP && time2off > 0 && idleMin >= time2off)
-  {
-    setMode(MODE_OFF);
-    BUZZ(600, 1);
+    // 1) SETTLE: heater OFF
+    heaterWrite(false);
+    vTaskDelay(tms(TEMP_SETTLE_MS));
+
+    // dummy read: aborts the conversion that ran with the heater ON and
+    // starts a clean one
+    thermocouple.readCelsius();
+    measureIdleVoltage();
+    wdtFeed();
+
+    // 2) CONVERT: heater stays OFF for the whole conversion
+    vTaskDelay(tms(MAX6675_CONV_MS));
+    wdtFeed();
+
+    // 3) read, decide, burst
+    SENSORCheck();
+    Thermostat();
+    publishTelemetry();
+
+    runBurst();
+    publishTelemetry();
+    wdtFeed();
+
+    heaterWrite(false);
+    vTaskDelayUntil(&lastWake, tms(FRAME_MS));
   }
 }
 
 // ============================================================================
-//  LED HANDLER  (common-anode: LOW = on)
+//  LOGIC TASK
 // ============================================================================
 void LED_Handler()
 {
-  bool r = HIGH, g = HIGH, b = HIGH;
+  bool r = HIGH, g = HIGH, b = HIGH; // common anode: LOW = on
   switch (mode)
   {
   case MODE_OFF:
-    b = LOW; // blue   = cold standby
+    b = LOW; // blue = cold standby
     break;
   case MODE_SLEEP:
     r = LOW; // purple = warm sleep
     b = LOW;
     break;
   case MODE_RUN:
-    r = LOW; // red    = heating
+    r = LOW; // red = heating
     break;
   case MODE_HOLD:
-    g = LOW; // green  = at temperature
+    g = LOW; // green = at temperature
     break;
   case MODE_BOOST:
     r = LOW; // yellow = boost
@@ -987,13 +957,175 @@ void LED_Handler()
   digitalWrite(LED_B_PIN, b);
 }
 
+void SLEEPCheck()
+{
+  bool onStand = (digitalRead(HANDLE_SENSE_PIN) == STAND_ACTIVE_LEVEL);
+  uint8_t m = mode;
+  bool active = (m == MODE_RUN || m == MODE_HOLD || m == MODE_BOOST);
+
+  if (userActivity)
+  {
+    userActivity = false;
+    sleepmillis = millis();
+  }
+  uint32_t idleMin = (millis() - sleepmillis) / 60000UL;
+
+  if (active && (onStand || (time2sleep > 0 && idleMin >= time2sleep)))
+  {
+    setMode(MODE_SLEEP);
+    BUZZ(onStand ? 150 : 400, onStand ? 1 : 2);
+  }
+  else if (m == MODE_SLEEP && time2off > 0 && idleMin >= time2off)
+  {
+    setMode(MODE_OFF);
+    BUZZ(600, 1);
+  }
+}
+
+void BoostCheck()
+{
+  if (mode == MODE_BOOST && timeOfBoost)
+  {
+    goneSeconds = (uint8_t)((millis() - boostmillis) / 1000);
+    if (goneSeconds >= timeOfBoost)
+    {
+      setMode(MODE_RUN);
+      BUZZ(200, 1);
+    }
+  }
+}
+
+void LogicTask(void *)
+{
+  TickType_t lastWake = xTaskGetTickCount();
+
+  for (;;)
+  {
+    handleButton();
+    handleEnableButton();
+
+    if (menuDepth == 0)
+    {
+      processButton();
+      SLEEPCheck();
+      BoostCheck();
+    }
+    else if (!uiOwnsButton)
+    {
+      // nobody wants button events right now (plain menus poll the pin)
+      shortPress = false;
+      longPress = false;
+    }
+
+    LED_Handler();
+    digitalWrite(PC13, (millis() / 500) & 1); // heartbeat
+
+    vTaskDelayUntil(&lastWake, tms(10));
+  }
+}
+
+// ============================================================================
+//  ROTARY ENCODER  (UI task only)
+// ============================================================================
+int16_t rotaryMin = TEMP_MIN;
+int16_t rotaryMax = TEMP_MAX;
+int16_t rotaryStep = TEMP_STEP;
+int16_t rotaryOffset = 0;
+int16_t rotaryBaseValue = 0;
+
+void rotaryISR() { encoder.tick(); }
+
+void setRotary(int rmin, int rmax, int rstep, int rvalue)
+{
+  rotaryMin = rmin;
+  rotaryMax = rmax;
+  rotaryStep = rstep;
+  rotaryBaseValue = rvalue;
+  rotaryOffset = encoder.getPosition();
+}
+
+int getRotary()
+{
+  int16_t delta = (int16_t)(encoder.getPosition() - rotaryOffset);
+  int16_t value = rotaryBaseValue + delta * rotaryStep;
+  if (value < rotaryMin)
+  {
+    value = rotaryMin;
+    rotaryOffset = encoder.getPosition();
+    rotaryBaseValue = rotaryMin;
+  }
+  else if (value > rotaryMax)
+  {
+    value = rotaryMax;
+    rotaryOffset = encoder.getPosition();
+    rotaryBaseValue = rotaryMax;
+  }
+  return value;
+}
+
+void ROTARYCheck()
+{
+  static uint16_t lastSet = 0;
+  uint16_t s = (uint16_t)getRotary();
+  SetTemp = s;
+  if (s != lastSet)
+  {
+    lastSet = s;
+    userActivity = true;
+  }
+}
+
+// ============================================================================
+//  UI: faults / tip missing
+// ============================================================================
+void UIFaultCheck()
+{
+  uint8_t f = faultPending;
+  if (f == FAULT_NONE)
+    return;
+
+  menuEnter(); // heater forbidden before the fault is cleared
+  setMode(MODE_OFF);
+  faultPending = FAULT_NONE;
+  if (f == FAULT_OVERCURRENT)
+    MessageScreen(OverCURRmessage, 2);
+  else
+    MessageScreen(OverVOLTmessage, 2);
+  menuExit();
+  sleepmillis = millis();
+}
+
+void UITipCheck()
+{
+  static bool shown = false;
+
+  if (tipOK)
+  {
+    shown = false;
+    return;
+  }
+  if (debugMode || shown) // disabled in debug mode
+    return;
+
+  shown = true;
+  menuEnter();
+  setMode(MODE_OFF);
+  MessageScreen(TipMissingMessage, 3);
+  menuExit();
+  sleepmillis = millis();
+}
+
 // ============================================================================
 //  MAIN SCREEN
 // ============================================================================
 void MainScreen()
 {
-  uint8_t pwmPct = (uint8_t)((uint16_t)lastDuty * 100 / 255);
-  bool atLimit = (lastDuty > 0 && (double)lastDuty + 2.0 >= powerCap);
+  Telemetry t = teleGet();
+  uint8_t m = mode;
+  uint8_t duty = (m == MODE_OFF) ? 0 : t.duty;
+  uint8_t pwmPct = (uint8_t)((uint16_t)duty * 100 / 255);
+  bool atLimit = (duty > 0 && (uint16_t)duty + 2 >= t.cap);
+  uint16_t setT = SetTemp;
 
   u8g.firstPage();
   do
@@ -1006,7 +1138,7 @@ void MainScreen()
     u8g.print(TipName[CurrentTip]);
 
     u8g.setCursor(90, 0);
-    switch (mode)
+    switch (m)
     {
     case MODE_OFF:
       u8g.print(F("STBY"));
@@ -1032,25 +1164,25 @@ void MainScreen()
 
     u8g.drawHLine(0, 14, 128);
 
-    // ── Centre: large current temperature ───────────────────────────────
-    u8g.setFont(u8g2_font_fub25_tf);
+    // ── Centre: large temperature ───────────────────────────────────────
+    //u8g.setFont(u8g2_font_fub25_tf);
     u8g.setFontPosTop();
 
-    if (!tipOK)
+    if (!t.tipOK)
     {
       u8g.setCursor(35, 17);
       u8g.print(F("---"));
     }
-    else if (CurrentTemp > TEMP_MAX)
+    else if (t.temp > TEMP_MAX)
     {
       u8g.setCursor(35, 17);
       u8g.print(F("OVT"));
     }
     else
     {
-      uint16_t t = (CurrentTemp < 0) ? 0 : (uint16_t)CurrentTemp;
-      u8g.setCursor((t < 10) ? 100 : (t < 100) ? 68 : 48, 17);
-      u8g.print(t);
+      uint16_t v = (t.temp < 0) ? 0 : (uint16_t)t.temp;
+      u8g.setCursor((v < 10) ? 100 : (v < 100) ? 68 : 48, 17);
+      u8g.print(v);
     }
 
     u8g.setFont(u8g2_font_9x15_tf);
@@ -1061,7 +1193,6 @@ void MainScreen()
     // ── Bottom bar ───────────────────────────────────────────────────────
     u8g.drawHLine(0, 48, 128);
 
-    // Max power setting
     u8g.setCursor(0, 51);
     u8g.print((uint16_t)MaxPower);
     u8g.print(F("W"));
@@ -1071,28 +1202,22 @@ void MainScreen()
     u8g.setCursor(0, 33);
 
     if (atLimit)
-    {
       u8g.drawButtonUTF8(0, 34, U8G2_BTN_INV, 5, 1, 1, "MAX");
-    }
     else if (pwmPct == 0)
-    {
       u8g.drawButtonUTF8(0, 34, U8G2_BTN_INV, 5, 1, 1, "OFF");
-    }
     else
     {
       u8g.print(pwmPct);
       u8g.print(F("%"));
     }
 
-    // SET temp
     u8g.setCursor(43, 51);
     u8g.print(F("SET:"));
-    u8g.setCursor((SetTemp < 100) ? 89 : 80, 51);
-    u8g.print(SetTemp);
+    u8g.setCursor((setT < 100) ? 89 : 80, 51);
+    u8g.print(setT);
     u8g.print(DEG "C");
 
-    // Boost countdown
-    if (mode == MODE_BOOST && timeOfBoost > 0)
+    if (m == MODE_BOOST && timeOfBoost > 0)
     {
       u8g.setCursor(50, 0);
       u8g.print((int)timeOfBoost - (int)goneSeconds);
@@ -1103,7 +1228,7 @@ void MainScreen()
 }
 
 // ============================================================================
-//  MENU SCREEN
+//  MENU SCREENS  (UI task; blocking loops are harmless in an RTOS)
 // ============================================================================
 uint8_t MenuScreen(const char *Items[], uint8_t numberOfItems, uint8_t selected)
 {
@@ -1139,19 +1264,17 @@ uint8_t MenuScreen(const char *Items[], uint8_t numberOfItems, uint8_t selected)
 
     if (lastbutton && digitalRead(ENC_SW_PIN))
     {
-      delay(10);
+      vTaskDelay(tms(10));
       lastbutton = false;
     }
+    vTaskDelay(tms(5));
   } while (digitalRead(ENC_SW_PIN) || lastbutton);
 
   BUZZ(60, 1);
   return selected;
 }
 
-// ============================================================================
-//  MESSAGE SCREEN  (waits for press AND release so the press that dismisses
-//  it cannot also wake the iron)
-// ============================================================================
+// Waits for press AND release, then flushes the button state machine
 void MessageScreen(const char *Items[], uint8_t numberOfItems)
 {
   bool lastbutton = !digitalRead(ENC_SW_PIN);
@@ -1171,22 +1294,18 @@ void MessageScreen(const char *Items[], uint8_t numberOfItems)
   {
     if (lastbutton && digitalRead(ENC_SW_PIN))
     {
-      delay(10);
+      vTaskDelay(tms(10));
       lastbutton = false;
     }
+    vTaskDelay(tms(5));
   } while (digitalRead(ENC_SW_PIN) || lastbutton);
 
   while (!digitalRead(ENC_SW_PIN))
-    delay(5);
-  delay(20);
-  btnState = BTN_IDLE;
-  shortPress = false;
-  longPress = false;
+    vTaskDelay(tms(5));
+  vTaskDelay(tms(20));
+  buttonFlush();
 }
 
-// ============================================================================
-//  INPUT SCREEN
-// ============================================================================
 uint16_t InputScreen(const char *Items[])
 {
   bool lastbutton = !digitalRead(ENC_SW_PIN);
@@ -1213,16 +1332,14 @@ uint16_t InputScreen(const char *Items[])
     } while (u8g.nextPage());
     if (lastbutton && digitalRead(ENC_SW_PIN))
     {
-      delay(10);
+      vTaskDelay(tms(10));
       lastbutton = false;
     }
+    vTaskDelay(tms(5));
   } while (digitalRead(ENC_SW_PIN) || lastbutton);
   return value;
 }
 
-// ============================================================================
-//  INPUT NAME SCREEN
-// ============================================================================
 uint8_t InputNameScreen()
 {
   uint8_t value = 65;
@@ -1248,44 +1365,36 @@ uint8_t InputNameScreen()
       } while (u8g.nextPage());
       if (lastbutton && digitalRead(ENC_SW_PIN))
       {
-        delay(10);
+        vTaskDelay(tms(10));
         lastbutton = false;
       }
+      vTaskDelay(tms(5));
     } while (digitalRead(ENC_SW_PIN) || lastbutton);
     TipName[CurrentTip][digit] = (char)value;
-    delay(10);
+    vTaskDelay(tms(10));
   }
   TipName[CurrentTip][TIPNAMELENGTH - 1] = 0;
   return value;
 }
 
 // ============================================================================
-//  INFO SCREEN  (control engine is off while in Setup -> heater OFF)
+//  INFO SCREEN  (heater is forbidden inside Setup; values from telemetry)
 // ============================================================================
 void InfoScreen()
 {
+  uiOwnsButton = true;
+  buttonFlush();
   bool exiting = false;
-  uint32_t lastRead = 0;
-  shortPress = false;
-  longPress = false;
-  globalButtonHandling = false;
 
   while (!exiting)
   {
-    handleButton();
-
-    if (millis() - lastRead >= 250)
-    {
-      lastRead = millis();
-      SENSORCheck();
-      VOLTAGE = readSupplyVoltage();
-    }
+    Telemetry t = teleGet();
+    uint8_t m = mode;
 
     u8g.firstPage();
     do
     {
-      handleButton();
-      u8g.setFont(u8g2_font_6x12_tf);
+      //u8g.setFont(u8g2_font_6x12_tf);
       u8g.setFontPosTop();
 
       u8g.setCursor(0, 0);
@@ -1297,10 +1406,10 @@ void InfoScreen()
 
       u8g.setCursor(0, 12);
       u8g.print(F("RAW:"));
-      u8g.print((int)SmoothedTEMP);
+      u8g.print((int)t.raw);
       u8g.print(F(" TMP:"));
-      if (tipOK)
-        u8g.print((int)CurrentTemp);
+      if (t.tipOK)
+        u8g.print((int)t.temp);
       else
         u8g.print(F("NOTIP"));
       u8g.print(F(" T:"));
@@ -1308,23 +1417,23 @@ void InfoScreen()
 
       u8g.setCursor(0, 24);
       u8g.print(F("V:"));
-      u8g.print(VOLTAGE, 1);
+      u8g.print(t.volt, 1);
       u8g.print(F(" I:"));
-      u8g.print(CURRENT, 1);
+      u8g.print(t.amps, 1);
       u8g.print(F("A P:"));
-      u8g.print((int)POWER);
+      u8g.print((int)t.watts);
       u8g.print(F("W"));
 
       u8g.setCursor(0, 36);
       u8g.print(F("CAP:"));
-      u8g.print((int)(powerCap * 100.0 / 255.0));
+      u8g.print((int)((uint16_t)t.cap * 100 / 255));
       u8g.print(F("% POn:"));
-      u8g.print((int)pOnEst);
+      u8g.print((int)t.pOn);
       u8g.print(F("W"));
 
       u8g.setCursor(0, 48);
       u8g.print(F("MODE:"));
-      switch (mode)
+      switch (m)
       {
       case MODE_OFF:
         u8g.print(F("STBY"));
@@ -1342,20 +1451,20 @@ void InfoScreen()
         u8g.print(F("BOOST"));
         break;
       }
-      u8g.print(tipOK ? F(" TIP:OK") : F(" TIP:--"));
+      u8g.print(t.tipOK ? F(" TIP:OK") : F(" TIP:--"));
     } while (u8g.nextPage());
 
-    if (shortPress || longPress)
+    if (takeEvent(shortPress) || takeEvent(longPress))
       exiting = true;
+    vTaskDelay(tms(50));
   }
 
-  globalButtonHandling = true;
-  shortPress = false;
-  longPress = false;
+  uiOwnsButton = false;
+  buttonFlush();
 }
 
 // ============================================================================
-//  CHANGE / DELETE / ADD TIP
+//  TIP SCREENS
 // ============================================================================
 void ChangeTipScreen()
 {
@@ -1386,15 +1495,16 @@ void ChangeTipScreen()
     } while (u8g.nextPage());
     if (lastbutton && digitalRead(ENC_SW_PIN))
     {
-      delay(10);
+      vTaskDelay(tms(10));
       lastbutton = false;
     }
+    vTaskDelay(tms(5));
   } while (digitalRead(ENC_SW_PIN) || lastbutton);
 
   BUZZ(60, 1);
   CurrentTip = selected;
   activeTrim = tipTrim[CurrentTip];
-  pOnEst = 0; // different tip -> re-measure power
+  pOnReset = true; // different tip -> Control re-measures power
 }
 
 void DeleteTipScreen()
@@ -1421,7 +1531,7 @@ void DeleteTipScreen()
   }
   NumberOfTips--;
   activeTrim = tipTrim[CurrentTip];
-  pOnEst = 0;
+  pOnReset = true;
 }
 
 void AddTipScreen()
@@ -1434,7 +1544,7 @@ void AddTipScreen()
   CurrentTip = NumberOfTips++;
   tipTrim[CurrentTip] = 0;
   activeTrim = 0;
-  pOnEst = 0;
+  pOnReset = true;
   InputNameScreen();
 }
 
@@ -1470,7 +1580,7 @@ void TipScreen()
 }
 
 // ============================================================================
-//  TEMP / TIMER / GENERAL / POWER SCREENS
+//  TEMP / TIMER / GENERAL / POWER
 // ============================================================================
 void TempScreen()
 {
@@ -1535,7 +1645,6 @@ void GeneralScreen()
   PIDenable = (sel == 1);
 }
 
-// Enter the desired maximum heater power (W). Applied by the power limiter.
 void PowerScreen()
 {
   setRotary(POWER_MIN, POWER_MAX_ABS, POWER_STEP, MaxPower);
@@ -1543,11 +1652,12 @@ void PowerScreen()
 }
 
 // ============================================================================
-//  SETUP SCREEN  (control engine disabled -> heater OFF inside menus)
+//  SETUP SCREEN
+//  menuEnter() was already done by the Logic task on the long press; this
+//  function releases it on exit.  The heater is forbidden for the whole time.
 // ============================================================================
 void SetupScreen()
 {
-  controlEnable(false);
   uint16_t savedTemp = SetTemp;
   uint8_t sel = 0;
   bool repeat = true;
@@ -1587,123 +1697,118 @@ void SetupScreen()
     }
   }
 
-  saveSettings();
-  userActivity = true; // reset idle timer only; does NOT wake from standby
+  saveSettings(); // heater is off here (menuDepth > 0)
+  userActivity = true;
   SetTemp = savedTemp;
   setRotary(TEMP_MIN, TEMP_MAX, TEMP_STEP, SetTemp);
-  faultPending = FAULT_NONE;
-  controlEnable(true);
+  menuExit();
+  buttonFlush(); // the "Return" press must not wake or boost the iron
 }
 
 // ============================================================================
-//  CALIBRATION SCREEN  (heats to default temp so you can compare against a
-//  reference thermometer; press = save, long press = cancel)
+//  CALIBRATION SCREEN
+//  Heats to the default temperature so you can compare against a reference
+//  thermometer.  Press = save, long press = cancel.
 // ============================================================================
 void CalibrationScreen()
 {
-  globalButtonHandling = false;
-  shortPress = false;
-  longPress = false;
+  uiOwnsButton = true;
+  buttonFlush();
 
   uint8_t prevMode = mode;
   uint16_t prevSet = SetTemp;
-  mode = MODE_RUN;
   SetTemp = DefaultTemp;
+  setMode(MODE_RUN);
+  calibActive = true; // the only case where heating is allowed inside a menu
 
   setRotary(-200, 200, 1, (int)tipTrim[CurrentTip]);
-  controlEnable(true);
 
   bool exiting = false;
-  uint32_t lastDraw = 0;
   int16_t trim = tipTrim[CurrentTip];
 
   while (!exiting)
   {
-    handleButton();
-    ControlTick();
-    FaultCheck();
+    UIFaultCheck();
 
     trim = (int16_t)getRotary();
-    activeTrim = trim; // live preview
+    activeTrim = trim; // live preview (Control applies it each frame)
 
-    if (millis() - lastDraw >= DRAW_INTERVAL)
+    Telemetry t = teleGet();
+    int16_t dispTemp = (int16_t)(t.raw + trim);
+    if (dispTemp < 0)
+      dispTemp = 0;
+
+    u8g.firstPage();
+    do
     {
-      lastDraw = millis();
-      int16_t dispTemp = (int16_t)(SmoothedTEMP + trim);
-      if (dispTemp < 0)
-        dispTemp = 0;
+      u8g.setFont(u8g2_font_9x15_tf);
+      u8g.setFontPosTop();
 
-      u8g.firstPage();
-      do
+      u8g.setCursor(0, 0);
+      u8g.print(TipName[CurrentTip]);
+      u8g.setCursor(62, 0);
+      u8g.print(F("CALIBRATE"));
+      u8g.drawHLine(0, 14, 128);
+
+      //u8g.setFont(u8g2_font_fub25_tf);
+      u8g.setFontPosTop();
+      if (!t.tipOK)
       {
-        u8g.setFont(u8g2_font_9x15_tf);
-        u8g.setFontPosTop();
-
-        u8g.setCursor(0, 0);
-        u8g.print(TipName[CurrentTip]);
-        u8g.setCursor(62, 0);
-        u8g.print(F("CALIBRATE"));
-        u8g.drawHLine(0, 14, 128);
-
-        u8g.setFont(u8g2_font_fub25_tf);
-        u8g.setFontPosTop();
-        if (!tipOK)
-        {
-          u8g.setCursor(0, 17);
-          u8g.print(F("---"));
-        }
+        u8g.setCursor(0, 17);
+        u8g.print(F("---"));
+      }
+      else
+      {
+        if (dispTemp < 10)
+          u8g.setCursor(36, 17);
+        else if (dispTemp < 100)
+          u8g.setCursor(18, 17);
         else
-        {
-          if (dispTemp < 10)
-            u8g.setCursor(36, 17);
-          else if (dispTemp < 100)
-            u8g.setCursor(18, 17);
-          else
-            u8g.setCursor(0, 17);
-          u8g.print(dispTemp);
-        }
+          u8g.setCursor(0, 17);
+        u8g.print(dispTemp);
+      }
 
-        u8g.setFont(u8g2_font_9x15_tf);
-        u8g.setFontPosTop();
-        u8g.setCursor(82, 17);
-        u8g.print(DEG "C now");
+      u8g.setFont(u8g2_font_9x15_tf);
+      u8g.setFontPosTop();
+      u8g.setCursor(82, 17);
+      u8g.print(DEG "C now");
 
-        u8g.drawHLine(0, 44, 128);
-        u8g.setCursor(0, 48);
-        u8g.print(F("Trim:"));
-        if (trim >= 0)
-          u8g.print(F("+"));
-        u8g.print((int)trim);
+      u8g.drawHLine(0, 44, 128);
+      u8g.setCursor(0, 48);
+      u8g.print(F("Trim:"));
+      if (trim >= 0)
+        u8g.print(F("+"));
+      u8g.print((int)trim);
 
-        u8g.setCursor(80, 48);
-        u8g.print(F("Prs=save"));
-      } while (u8g.nextPage());
-    }
+      u8g.setCursor(80, 48);
+      u8g.print(F("Prs=save"));
+    } while (u8g.nextPage());
 
-    if (shortPress)
+    if (takeEvent(shortPress))
     {
-      shortPress = false;
+      calibActive = false;
+      heaterCut(); // heater OFF before the flash write
       tipTrim[CurrentTip] = trim;
       activeTrim = trim;
       saveSettings();
       BUZZ(80, 2);
       exiting = true;
     }
-
-    if (longPress)
+    else if (takeEvent(longPress))
     {
-      longPress = false;
       activeTrim = tipTrim[CurrentTip]; // cancel
       exiting = true;
     }
+
+    vTaskDelay(tms(50));
   }
 
-  controlEnable(false); // back to menu context: heater OFF
-  mode = prevMode;
+  calibActive = false;
+  heaterCut();
+  setMode(prevMode);
   SetTemp = prevSet;
-  shortPress = false;
-  longPress = false;
-  globalButtonHandling = true;
+  uiOwnsButton = false;
+  buttonFlush();
   setRotary(TEMP_MIN, TEMP_MAX, TEMP_STEP, SetTemp);
 }
 
@@ -1758,7 +1863,6 @@ void loadSettings()
   memcpy(tipTrim, settings.TempOffset, sizeof(tipTrim));
   memcpy(TipName, settings.TipName, sizeof(TipName));
 
-  // Sanity checks
   if (NumberOfTips < 1 || NumberOfTips > TIPMAX)
     NumberOfTips = 1;
   if (CurrentTip >= NumberOfTips)
@@ -1794,17 +1898,52 @@ void saveSettings()
   memcpy(settings.TipName, TipName, sizeof(TipName));
 
   EEPROM.put(0, settings);
-  EEPROM.commit();
+  EEPROM.commit(); // stalls the whole MCU briefly: heater must be OFF here
 }
 
 // ============================================================================
-//  SETUP
+//  UI TASK
+// ============================================================================
+void UITask(void *)
+{
+  if (wdtResetFlag)
+  {
+    menuEnter();
+    MessageScreen(WdtMessage, 3);
+    menuExit();
+  }
+
+  TickType_t lastWake = xTaskGetTickCount();
+
+  for (;;)
+  {
+    if (setupRequested)
+    {
+      setupRequested = false;
+      SetupScreen();
+    }
+
+    ROTARYCheck();
+    UIFaultCheck();
+    UITipCheck();
+    MainScreen();
+
+    vTaskDelayUntil(&lastWake, tms(DRAW_INTERVAL));
+  }
+}
+
+// ============================================================================
+//  SETUP / LOOP
 // ============================================================================
 void setup()
 {
   // Heater OFF before anything else
   pinMode(CTRL_PIN, OUTPUT);
-  heaterPin(false);
+  heaterWrite(false);
+
+#if WATCHDOG_ENABLE
+  wdtResetFlag = IWatchdog.isReset(true);
+#endif
 
   pinMode(VIN_PIN, INPUT_ANALOG);
   pinMode(I_PIN, INPUT_ANALOG);
@@ -1819,13 +1958,12 @@ void setup()
   pinMode(LED_B_PIN, OUTPUT);
   pinMode(PB2, OUTPUT);
   pinMode(PC13, OUTPUT);
-
   digitalWrite(BUZZ_PIN, LOW);
   digitalWrite(PC13, HIGH);
 
   analogReadResolution(12);
 
-  u8g.setBusClock(400000); // faster refresh = less blocking time
+  u8g.setBusClock(400000);
   u8g.begin();
   u8g.enableUTF8Print();
 
@@ -1836,7 +1974,7 @@ void setup()
   ctrl.SetMode(MANUAL);
   pidActive = false;
 
-  calibrateCurrentOffset(); // heater is off
+  calibrateCurrentOffset();
 
   attachInterrupt(digitalPinToInterrupt(ENC_DT_PIN), rotaryISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENC_CLK_PIN), rotaryISR, CHANGE);
@@ -1844,48 +1982,42 @@ void setup()
   SetTemp = DefaultTemp;
   setRotary(TEMP_MIN, TEMP_MAX, TEMP_STEP, DefaultTemp);
 
-  // Prime the temperature reading (heater is off, MAX6675 needs ~220 ms)
+  // Prime the temperature (heater off, MAX6675 needs ~220 ms)
   for (uint8_t i = 0; i < 3 && !tipOK; i++)
   {
     delay(250);
     SENSORCheck();
   }
   VOLTAGE = readSupplyVoltage();
+  publishTelemetry();
 
-  mode = MODE_OFF; // cold standby: heater stays OFF until enable is pressed
+  mode = MODE_OFF; // cold standby until enable is pressed
   sleepmillis = millis();
 
-  controlEnable(true);
+  buzzerQueue = xQueueCreate(4, sizeof(BuzzCmd));
+  if (!buzzerQueue)
+    fatalHalt();
+
+  if (xTaskCreate(ControlTask, "ctl", STACK_CONTROL, NULL, PRIO_CONTROL, &controlTaskHandle) != pdPASS)
+    fatalHalt();
+  if (xTaskCreate(LogicTask, "log", STACK_LOGIC, NULL, PRIO_LOGIC, NULL) != pdPASS)
+    fatalHalt();
+  if (xTaskCreate(BuzzerTask, "buz", STACK_BUZZER, NULL, PRIO_BUZZER, NULL) != pdPASS)
+    fatalHalt();
+  if (xTaskCreate(UITask, "ui", STACK_UI, NULL, PRIO_UI, NULL) != pdPASS)
+    fatalHalt();
+
   BUZZ(300, 2);
+
+#if WATCHDOG_ENABLE
+  IWatchdog.begin(WATCHDOG_US); // fed by the Control task
+#endif
+
+  vTaskStartScheduler(); // does not return
+  fatalHalt();
 }
 
-// ============================================================================
-//  LOOP
-// ============================================================================
 void loop()
 {
-  static uint32_t lastDraw = 0;
-
-  ControlTick();
-
-  handleButton();
-  processButton();
-  handleEnableButton();
-  ROTARYCheck();
-  SLEEPCheck();
-  FaultCheck();
-  TipCheck();
-
-  ControlTick();
-
-  if (millis() - lastDraw >= DRAW_INTERVAL)
-  {
-    lastDraw = millis();
-    MainScreen();
-  }
-
-  LED_Handler();
-
-  // heartbeat on the on-board LED
-  digitalWrite(PC13, (millis() / 500) & 1);
+  // never reached: everything runs in tasks
 }

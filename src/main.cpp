@@ -104,7 +104,7 @@
 #define DEBUG_DEFAULT true
 
 // ---- Power / current sensing: 0.01 ohm shunt read DIRECTLY by the 12-bit ADC
-#define SHUNT_OHMS 0.01f
+#define SHUNT_OHMS 0.1f
 #define I_AMP_ENABLE false // amplifier compensation kept but inactive
 #define I_AMP_GAIN 80.0f
 #define I_AMP_GAIN_EFF (I_AMP_ENABLE ? I_AMP_GAIN : 1.0f)
@@ -130,8 +130,8 @@
 #define DEBOUNCE_TIME 30
 #define DRAW_INTERVAL 100
 
-#define STAND_ACTIVE_LEVEL HIGH
-#define ENABLE_ACTIVE_LEVEL HIGH
+#define STAND_ACTIVE_LEVEL LOW
+#define ENABLE_ACTIVE_LEVEL LOW
 
 // ============================================================================
 //  MODES
